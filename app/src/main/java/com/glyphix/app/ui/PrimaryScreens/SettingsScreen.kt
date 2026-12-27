@@ -20,10 +20,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Login
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -43,6 +39,8 @@ import com.glyphix.app.BuildConfig
 import com.glyphix.app.R
 import com.glyphix.app.model.DeviceProfile
 import com.glyphix.app.ui.*
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material.icons.automirrored.rounded.*
 
 /**
  * Settings Screen replicating `Assets/settings.png` while maintaining
@@ -70,11 +68,14 @@ internal fun SettingsScreen(
     val isGlass = LocalIsGlassTheme.current
     val haptics = LocalHapticFeedback.current
     val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
+    val isAnonymous by viewModel.isAnonymous.collectAsStateWithLifecycle()
+    val firebaseUser = remember(userProfile, isAnonymous) {
+        com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+    }
     val selectedTheme by viewModel.selectedTheme.collectAsStateWithLifecycle()
     val selectedFont by viewModel.selectedFont.collectAsStateWithLifecycle()
     val m3eEnabled by viewModel.m3eEnabled.collectAsStateWithLifecycle()
     val bananaMode by viewModel.bananaModeEnabled.collectAsStateWithLifecycle()
-    val penisMode by viewModel.penisModeEnabled.collectAsStateWithLifecycle()
     val hideNoveltyMode by viewModel.hideNoveltyMode.collectAsStateWithLifecycle()
     val spectrumGain by viewModel.spectrumGain.collectAsStateWithLifecycle()
     val developerModeEnabled by viewModel.developerModeEnabled.collectAsStateWithLifecycle()
@@ -89,9 +90,254 @@ internal fun SettingsScreen(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // 0. Glyphix account (Firebase identity only)
+        AnimatedItem {
+            MockupCard {
+                Text(
+                    text = "Glyphix Account",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    ),
+                    color = mockupTextColor()
+                )
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            val photo = if (isAnonymous) null else userProfile?.profilePictureUrl ?: firebaseUser?.photoUrl?.toString()
+                            if (!photo.isNullOrBlank()) {
+                                coil3.compose.AsyncImage(
+                                    model = photo,
+                                    contentDescription = null,
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize().clip(CircleShape)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (isAnonymous) Icons.Rounded.PersonOutline else Icons.Rounded.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isAnonymous) "Guest Profile" else
+                                userProfile?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: firebaseUser?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: "Glyphix User",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                            color = mockupTextColor(),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (isAnonymous) {
+                                "Sign in to sync your Glyphix profile and stats"
+                            } else {
+                                firebaseUser?.email?.takeIf { it.isNotBlank() } ?: "Glyphix account connected"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = mockupSubtextColor(),
+                            maxLines = 2,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                if (isAnonymous) {
+                    Button(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            onGoogleSignIn()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Login,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sign in with Google", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                onOpenProfile()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Profile", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                viewModel.signOut()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Sign Out", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0b. Built-in Music Engine & Failover Card
+        val musicFeature = com.glyphix.app.music.MusicIntegration.feature
+        if (musicFeature != null) {
+            AnimatedItem {
+                val activeEngine by musicFeature.activeEngine.collectAsStateWithLifecycle()
+                val autoFailover by musicFeature.autoFailoverEnabled.collectAsStateWithLifecycle()
+                val musicSession by musicFeature.googleAccount.collectAsStateWithLifecycle()
+                var confirmMusicDisconnect by remember { mutableStateOf(false) }
+                if (confirmMusicDisconnect) {
+                    AlertDialog(
+                        onDismissRequest = { confirmMusicDisconnect = false },
+                        title = { Text("Disconnect music sessions?") },
+                        text = { Text("This clears the active local JusPlayer and SimpMusic sessions. Your Glyphix account stays signed in and your provider account is not deleted.") },
+                        confirmButton = {
+                            TextButton(onClick = { confirmMusicDisconnect = false; musicFeature.signOutGoogle() }) { Text("Disconnect") }
+                        },
+                        dismissButton = { TextButton(onClick = { confirmMusicDisconnect = false }) { Text("Cancel") } },
+                    )
+                }
+
+                MockupCard {
+                    Text(
+                        text = "Music Engine",
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp
+                        ),
+                        color = mockupTextColor()
+                    )
+                    Text(
+                        text = "Switch playback engine or auto-failover seamlessly",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = mockupSubtextColor()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = when {
+                            musicSession.isMusicSynced -> "Music session saved in both engines"
+                            musicSession.isSignedIn -> "Saved local music session (check second engine)"
+                            else -> "No saved music session"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = mockupTextColor()
+                    )
+                    Text(
+                        text = "Optional service session for the music engines only. Does not sign in to Glyphix.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = mockupSubtextColor()
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = { musicFeature.openYouTubeMusicLogin() }
+                        ) { Text(if (musicSession.isSignedIn) "Reconnect" else "Connect music") }
+                        if (musicSession.isSignedIn) OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = { confirmMusicDisconnect = true }
+                        ) { Text("Disconnect") }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        com.glyphix.app.music.MusicEngine.entries.forEach { engine ->
+                            val selected = engine == activeEngine
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                        musicFeature.selectEngine(engine)
+                                    },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                )
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = engine.displayName,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else mockupTextColor(),
+                                        maxLines = 1
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = if (engine == com.glyphix.app.music.MusicEngine.JUSPLAYER) "Primary" else "Fallback",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else mockupSubtextColor(),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Auto-failover to SimpMusic",
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
+                                color = mockupTextColor()
+                            )
+                            Text(
+                                text = "Switch automatically if JusPlayer hits a stream error",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                color = mockupSubtextColor()
+                            )
+                        }
+                        MockupPillToggle(
+                            checked = autoFailover,
+                            onCheckedChange = { musicFeature.setAutoFailover(it) }
+                        )
+                    }
+                }
+            }
+        }
+
         // 1. Appearance Card (Replicating `settings.png` with animated inline drawers)
         AnimatedItem {
             MockupCard {
@@ -150,14 +396,14 @@ internal fun SettingsScreen(
                     ) + fadeOut()
                 ) {
                     val themes = listOf(
-                        "Default" to Icons.Outlined.Palette,
-                        "Nothing" to Icons.Outlined.DarkMode,
-                        "Nothing Red" to Icons.Outlined.LocalFireDepartment,
-                        "Glass" to Icons.Outlined.AutoAwesome,
-                        "Music" to Icons.Outlined.MusicNote,
-                        "Material You" to Icons.Outlined.ColorLens,
-                        "Monster Classic" to Icons.Outlined.FlashOn,
-                        "Monster Ultra White" to Icons.Outlined.LightMode
+                        "Default" to Icons.Rounded.Palette,
+                        "Nothing" to Icons.Rounded.DarkMode,
+                        "Nothing Red" to Icons.Rounded.LocalFireDepartment,
+                        "Glass" to Icons.Rounded.AutoAwesome,
+                        "Music" to Icons.Rounded.MusicNote,
+                        "Material You" to Icons.Rounded.ColorLens,
+                        "Monster Classic" to Icons.Rounded.FlashOn,
+                        "Monster Ultra White" to Icons.Rounded.LightMode
                     )
 
                     FlowRow(
@@ -228,10 +474,10 @@ internal fun SettingsScreen(
                     ) + fadeOut()
                 ) {
                     val fonts = listOf(
-                        "Rondana" to Icons.Outlined.FontDownload,
-                        "NDot" to Icons.Outlined.TextFields,
-                        "NType" to Icons.Outlined.Title,
-                        "Default" to Icons.Outlined.FontDownload
+                        "Rondana" to Icons.Rounded.FontDownload,
+                        "NDot" to Icons.Rounded.TextFields,
+                        "NType" to Icons.Rounded.Title,
+                        "Default" to Icons.Rounded.FontDownload
                     )
 
                     FlowRow(
@@ -326,25 +572,29 @@ internal fun SettingsScreen(
 
                 Spacer(Modifier.height(14.dp))
 
-                // Strobe effect toggle
+                // Dedicated rapid strobe is unavailable; ordinary audio-reactive modes remain.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Strobe Mode",
+                        text = "Strobe mode",
                         style = MaterialTheme.typography.bodyLarge.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 16.sp
                         ),
                         color = mockupTextColor()
                     )
-                    MockupPillToggle(
-                        checked = strobeEnabled,
-                        onCheckedChange = { onStrobeEnabledChanged(it) }
-                    )
+                    Text("Unavailable", style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                Text(
+                    "Rapid alternation is disabled in this release. Other Glyph effects can still change brightness; stop if uncomfortable.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 5.dp)
+                )
 
                 Spacer(Modifier.height(14.dp))
 
@@ -432,10 +682,10 @@ internal fun SettingsScreen(
                     ) + fadeOut()
                 ) {
                     val patterns = listOf(
-                        "pulse" to Icons.Outlined.GraphicEq,
-                        "wave" to Icons.Outlined.Waves,
-                        "circular" to Icons.Outlined.RotateRight,
-                        "sweep" to Icons.Outlined.BlurOn
+                        "pulse" to Icons.Rounded.GraphicEq,
+                        "wave" to Icons.Rounded.Waves,
+                        "circular" to Icons.Rounded.RotateRight,
+                        "sweep" to Icons.Rounded.BlurOn
                     )
 
                     FlowRow(
@@ -506,30 +756,8 @@ internal fun SettingsScreen(
                         onCheckedChange = { viewModel.setHideNoveltyMode(it) }
                     )
                 }
-                if (!hideNoveltyMode) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "🍆 Penis Mode",
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp
-                        ),
-                        color = mockupTextColor()
-                    )
-                    MockupPillToggle(
-                        checked = penisMode,
-                        onCheckedChange = { viewModel.setPenisModeEnabled(it) }
-                    )
-                }
 
                 Spacer(Modifier.height(14.dp))
-
-                }
-
                 val aodEnabled by viewModel.aodEnabled.collectAsStateWithLifecycle()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -591,6 +819,30 @@ internal fun SettingsScreen(
 
                 Spacer(Modifier.height(12.dp))
 
+                // App info & credits
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { viewModel.showAbout() }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = mockupAccentColor(),
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "App info & credits",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = mockupTextColor()
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
                 // Discord Link
                 Row(
                     modifier = Modifier
@@ -607,7 +859,7 @@ internal fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ChatBubbleOutline,
+                            imageVector = Icons.Rounded.ChatBubbleOutline,
                             contentDescription = null,
                             tint = mockupAccentColor(),
                             modifier = Modifier.size(20.dp)
@@ -619,7 +871,7 @@ internal fun SettingsScreen(
                         )
                     }
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = null,
                         tint = mockupSubtextColor(),
                         modifier = Modifier.size(18.dp)
@@ -708,7 +960,7 @@ internal fun SettingsScreen(
                         devices.forEach { (name, id) ->
                             OptionTile(
                                 label = name,
-                                icon = Icons.Outlined.Smartphone,
+                                icon = Icons.Rounded.Smartphone,
                                 isSelected = spoofedDevice == id,
                                 onClick = { viewModel.setSpoofedDevice(id) }
                             )

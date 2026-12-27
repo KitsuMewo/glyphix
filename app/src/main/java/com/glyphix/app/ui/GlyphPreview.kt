@@ -225,9 +225,7 @@ fun GlyphPreviewContent(
     Box(
         modifier = modifier
             .padding(horizontal = 4.dp)
-            .clip(RoundedCornerShape(40.dp))
-            .background(Color(0xFF0A0A0A))
-            .padding(24.dp),
+            .padding(8.dp),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -369,7 +367,7 @@ fun GlyphPreviewContent(
 
                     DeviceProfile.DEVICE_NP4A -> {
                         paths["p4a_bar"]?.let {
-                            drawPathAddressable(this, it, color, (0..6).toList(), vizState, baseOpacity, scale, glowPaint, vertical = true, specialColors = mapOf(6 to Color.Red))
+                            drawPathAddressable(this, it, color, (0..5).toList(), vizState, baseOpacity, scale, glowPaint, vertical = true)
                         }
                     }
 
@@ -379,7 +377,7 @@ fun GlyphPreviewContent(
                             drawPath(it, Color.White.copy(alpha = 0.15f), style = Stroke(width = 1f))
                         }
                         paths["p4b_bar"]?.let {
-                            drawPathAddressable(this, it, color, (0..4).toList(), vizState, baseOpacity, scale, glowPaint, vertical = true, specialColors = mapOf(4 to Color.Red))
+                            drawPathAddressable(this, it, color, (0..3).toList(), vizState, baseOpacity, scale, glowPaint, vertical = true)
                         }
                     }
 

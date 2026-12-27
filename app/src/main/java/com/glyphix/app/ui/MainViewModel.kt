@@ -49,6 +49,7 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 enum class Tab(val label: String, val labelRes: Int) {
+    Music("Music", R.string.tab_music),
     Audio("Audio", R.string.tab_audio), 
     Leaderboard("Leaderboard", R.string.tab_leaderboard),
     Glyphs("Glyphs", R.string.tab_glyphs), 
@@ -181,6 +182,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val _isAnonymous = MutableStateFlow(true)
     val isAnonymous = _isAnonymous.asStateFlow()
 
+    val _unifiedGoogleAccount = MutableStateFlow(com.glyphix.app.music.UnifiedGoogleAccount())
+    val unifiedGoogleAccount = _unifiedGoogleAccount.asStateFlow()
+
+    fun onUnifiedGoogleAccountUpdated(account: com.glyphix.app.music.UnifiedGoogleAccount) {
+        // Music-service sessions are not proof of a Glyphix/Firebase identity.
+        _unifiedGoogleAccount.value = account
+    }
+
+    fun runGlyphTestSweep() {
+        MainActivity.serviceStatic?.runGlyphTestSweep()
+    }
+
     sealed class AppUpdateStatus {
         object Idle : AppUpdateStatus()
         object Checking : AppUpdateStatus()
@@ -227,43 +240,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun hideLicense() { _isShowingLicense.value = false }
 
     fun fetchLicense() {
+        // Licence notices must correspond to this binary, not a moving main branch.
         viewModelScope.launch(Dispatchers.IO) {
-            if (_licenseStatus.value !is LicenseStatus.Success) {
-                _licenseStatus.value = LicenseStatus.Loading
-            }
-            var connection: HttpURLConnection? = null
-            try {
-                val url = URL("https://raw.githubusercontent.com/oliver-lebaigue-bright-bench/glyph-syncronator/main/LICENSE?t=${System.currentTimeMillis()}")
-                connection = url.openConnection() as HttpURLConnection
-                connection.useCaches = false
-                connection.connectTimeout = 5000
-                connection.readTimeout = 5000
-
-                if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                    val content = connection.inputStream.bufferedReader().use { it.readText() }
-                    if (content.isNotBlank()) {
-                        _licenseStatus.value = LicenseStatus.Success(content)
-                    }
-                } else if (_licenseStatus.value !is LicenseStatus.Success) {
-                    val bundled = loadBundledLicense()
-                    if (bundled.isNotBlank()) {
-                        _licenseStatus.value = LicenseStatus.Success(bundled)
-                    } else {
-                        _licenseStatus.value = LicenseStatus.Error("Failed to load license: ${connection.responseCode}")
-                    }
-                }
-            } catch (e: Exception) {
-                if (_licenseStatus.value !is LicenseStatus.Success) {
-                    val bundled = loadBundledLicense()
-                    if (bundled.isNotBlank()) {
-                        _licenseStatus.value = LicenseStatus.Success(bundled)
-                    } else {
-                        _licenseStatus.value = LicenseStatus.Error(e.message ?: "Unknown error")
-                    }
-                }
-            } finally {
-                connection?.disconnect()
-            }
+            val bundled = loadBundledLicense()
+            _licenseStatus.value = if (bundled.isNotBlank()) LicenseStatus.Success(bundled)
+                else LicenseStatus.Error("Bundled licence is unavailable")
         }
     }
 
@@ -296,23 +277,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun showProfile() { _isShowingProfile.value = true }
     fun hideProfile() { _isShowingProfile.value = false }
 
+    private val _isShowingAbout = MutableStateFlow(false)
+    val isShowingAbout = _isShowingAbout.asStateFlow()
+    fun showAbout() { _isShowingAbout.value = true }
+    fun hideAbout() { _isShowingAbout.value = false }
+
     private val _isShowingStats = MutableStateFlow(false)
     val isShowingStats = _isShowingStats.asStateFlow()
     fun showStats() { _isShowingStats.value = true }
     fun hideStats() { _isShowingStats.value = false }
 
     fun updateDisplayName(name: String) {
-        val current = _userProfile.value
-        val updated = current?.copy(displayName = name) ?: UserProfile(
-            userId = userId.value ?: "anon",
-            displayName = name,
-            createdAt = System.currentTimeMillis()
-        )
-        _userProfile.value = updated
-        _userNickname.value = name
-        viewModelScope.launch(Dispatchers.IO) {
-            userRepository.saveUserProfile(updated)
-        }
+        updateProfile(name, null)
     }
 
     fun updateProfile(name: String) = updateDisplayName(name)
@@ -376,19 +352,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val hideNoveltyMode = _hideNoveltyMode.asStateFlow()
     fun setHideNoveltyMode(hidden: Boolean) {
         _hideNoveltyMode.value = hidden
-        if (hidden) setPenisModeEnabled(false)
         ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
             .edit { putBoolean("hide_novelty_mode", hidden) }
-    }
-
-    private val _penisModeEnabled = MutableStateFlow(false)
-    val penisModeEnabled = _penisModeEnabled.asStateFlow()
-    fun setPenisModeEnabled(enabled: Boolean) {
-        _penisModeEnabled.value = enabled
-        viewModelScope.launch(Dispatchers.IO) {
-            ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
-                .edit { putBoolean("penis_mode_enabled", enabled) }
-        }
     }
 
     private val _overlayWidth = MutableStateFlow(120)
@@ -678,7 +643,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun fetchGitHubReleases(): List<Announcement> = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
-            val url = URL("https://api.github.com/repos/oliver-lebaigue-bright-bench/glyph-syncronator/releases?per_page=10")
+            val url = URL("https://api.github.com/repos/oliver-lebaigue-bright-bench/glyphix/releases?per_page=10")
             connection = url.openConnection() as HttpURLConnection
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             connection.setRequestProperty("User-Agent", "Glyphix-App")
@@ -692,6 +657,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val releases = mutableListOf<Announcement>()
                 for (i in 0 until jsonArray.length()) {
                     val relObj = jsonArray.getJSONObject(i)
+                    if (relObj.optBoolean("draft")) continue
+                    val isPrerelease = relObj.optBoolean("prerelease")
                     val tagName = relObj.optString("tag_name", "")
                     val name = relObj.optString("name", "").ifBlank { tagName }
                     val body = relObj.optString("body", "")
@@ -711,14 +678,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     var apkUrl: String? = null
+                    var bestRank = Int.MAX_VALUE
                     val assets = relObj.optJSONArray("assets")
                     if (assets != null) {
                         for (j in 0 until assets.length()) {
                             val asset = assets.getJSONObject(j)
-                            val assetName = asset.optString("name", "")
-                            if (assetName.endsWith(".apk", ignoreCase = true)) {
-                                apkUrl = asset.optString("browser_download_url")
-                                break
+                            val candidate = asset.optString("browser_download_url")
+                            val rank = com.glyphix.app.logic.update.ReleaseAssets.rank(asset.optString("name"), android.os.Build.SUPPORTED_ABIS)
+                            if (rank < bestRank && com.glyphix.app.logic.update.UpdatePolicy.allowedAsset(candidate)) {
+                                apkUrl = candidate
+                                bestRank = rank
                             }
                         }
                     }
@@ -732,8 +701,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             style = "UPDATE",
                             link = htmlUrl.takeIf { it.isNotBlank() },
                             linkText = "View on GitHub",
-                            apkUrl = apkUrl,
-                            version = tagName
+                            apkUrl = apkUrl.takeUnless { isPrerelease },
+                            version = tagName.takeUnless { isPrerelease }
                         )
                     )
                 }
@@ -750,27 +719,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun isNewerVersion(remoteVersion: String, currentVersion: String): Boolean {
-        return try {
-            val cleanRemote = remoteVersion.trim().removePrefix("v").removePrefix("V")
-            val cleanCurrent = currentVersion.trim().removePrefix("v").removePrefix("V")
-
-            val remoteParts = cleanRemote.split(".", "-", "_")
-            val currentParts = cleanCurrent.split(".", "-", "_")
-
-            val maxLen = maxOf(remoteParts.size, currentParts.size)
-            for (i in 0 until maxLen) {
-                val rPart = remoteParts.getOrNull(i)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 0
-                val cPart = currentParts.getOrNull(i)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 0
-                if (rPart > cPart) return true
-                if (rPart < cPart) return false
-            }
-            false
-        } catch (e: Exception) {
-            Log.e("MainViewModel", "Error comparing versions: remote=$remoteVersion, current=$currentVersion", e)
-            false
-        }
-    }
+    fun isNewerVersion(remoteVersion: String, currentVersion: String): Boolean =
+        com.glyphix.app.logic.update.ReleaseVersion.isNewer(remoteVersion, currentVersion)
 
     fun checkAppUpdate(userInitiated: Boolean = true) {
         viewModelScope.launch {
@@ -779,11 +729,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val releases = fetchGitHubReleases()
                 if (releases.isNotEmpty()) {
                     _gitHubReleases.value = releases
-                    val latestRelease = releases.firstOrNull()
+                    val latestRelease = releases.filter { com.glyphix.app.logic.update.ReleaseVersion.isStable(it.version) }
+                        .maxWithOrNull { a, b -> com.glyphix.app.logic.update.ReleaseVersion.parse(a.version).compareTo(com.glyphix.app.logic.update.ReleaseVersion.parse(b.version)) }
                     if (latestRelease != null && latestRelease.version != null && isNewerVersion(latestRelease.version, BuildConfig.VERSION_NAME)) {
                         _appUpdateStatus.value = AppUpdateStatus.Available(
                             version = latestRelease.version,
-                            url = latestRelease.link ?: "https://github.com/oliver-lebaigue-bright-bench/glyph-syncronator/releases",
+                            url = latestRelease.link ?: "https://github.com/oliver-lebaigue-bright-bench/glyphix/releases",
                             apkUrl = latestRelease.apkUrl,
                             title = latestRelease.title,
                             changelog = latestRelease.message
@@ -817,99 +768,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadAndInstallUpdate(apkUrl: String, versionName: String) {
+        if (_appUpdateStatus.value is AppUpdateStatus.Downloading) return
+        _appUpdateStatus.value = AppUpdateStatus.Downloading(0f)
         viewModelScope.launch(Dispatchers.IO) {
-            _appUpdateStatus.value = AppUpdateStatus.Downloading(0f)
             var connection: HttpURLConnection? = null
+            var partial: File? = null
+            var keep = false
             try {
-                Log.d("MainViewModel", "Starting update download from $apkUrl")
+                require(com.glyphix.app.logic.update.UpdatePolicy.allowedAsset(apkUrl)) {
+                    "Update must come from the official Glyphix GitHub release."
+                }
                 var currentUrl = apkUrl
-                var redirectCount = 0
-                var finalConnection: HttpURLConnection? = null
-
-                while (redirectCount < 5) {
-                    val url = URL(currentUrl)
-                    connection = url.openConnection() as HttpURLConnection
-                    connection.instanceFollowRedirects = true
-                    connection.setRequestProperty("User-Agent", "Glyphix-App")
-                    connection.connectTimeout = 15000
-                    connection.readTimeout = 60000
-
-                    val responseCode = connection.responseCode
-                    if (responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
-                        responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
-                        responseCode == 307 || responseCode == 308
-                    ) {
-                        val location = connection.getHeaderField("Location")
-                        connection.disconnect()
-                        if (location != null) {
-                            currentUrl = location
-                            redirectCount++
-                            continue
+                var ready = false
+                repeat(6) {
+                    if (!ready) {
+                        require(com.glyphix.app.logic.update.UpdatePolicy.allowedRedirect(currentUrl)) { "Untrusted update redirect." }
+                        val conn = URL(currentUrl).openConnection() as HttpURLConnection
+                        connection = conn
+                        conn.instanceFollowRedirects = false
+                        conn.setRequestProperty("User-Agent", "Glyphix-App")
+                        conn.connectTimeout = 15000
+                        conn.readTimeout = 60000
+                        val status = conn.responseCode
+                        if (status in listOf(301, 302, 303, 307, 308)) {
+                            val location = conn.getHeaderField("Location") ?: error("Missing redirect.")
+                            currentUrl = java.net.URI(currentUrl).resolve(location).toString()
+                            conn.disconnect()
+                            connection = null
+                        } else {
+                            require(status == HttpURLConnection.HTTP_OK) { "Download failed: HTTP $status" }
+                            ready = true
                         }
-                    }
-                    finalConnection = connection
-                    break
-                }
-
-                val conn = finalConnection ?: throw Exception("Failed to establish connection")
-                val responseCode = conn.responseCode
-                if (responseCode == HttpURLConnection.HTTP_OK) {
-                    val fileLength = conn.contentLengthLong.takeIf { it > 0 } ?: conn.contentLength.toLong()
-                    val cacheDir = ctx.externalCacheDir ?: ctx.cacheDir
-                    val destinationFile = File(cacheDir, "update_${versionName.replace('/', '_')}.apk")
-                    
-                    if (destinationFile.exists()) {
-                        destinationFile.delete()
-                    }
-
-                    conn.inputStream.use { input ->
-                        FileOutputStream(destinationFile).use { output ->
-                            val buffer = ByteArray(32768)
-                            var bytesRead: Int
-                            var totalBytesRead = 0L
-
-                            while (input.read(buffer).also { bytesRead = it } != -1) {
-                                output.write(buffer, 0, bytesRead)
-                                totalBytesRead += bytesRead
-                                if (fileLength > 0) {
-                                    val progress = (totalBytesRead.toFloat() / fileLength.toFloat()).coerceIn(0f, 1f)
-                                    _appUpdateStatus.value = AppUpdateStatus.Downloading(progress)
-                                }
-                            }
-                        }
-                    }
-
-                    if (destinationFile.exists() && destinationFile.length() > 0) {
-                        Log.d("MainViewModel", "Update downloaded successfully (${destinationFile.length()} bytes)")
-                        _appUpdateStatus.value = AppUpdateStatus.Idle
-                        withContext(Dispatchers.Main) {
-                            installApk(destinationFile)
-                        }
-                    } else {
-                        throw Exception("Downloaded file is empty or missing")
-                    }
-                } else {
-                    Log.e("MainViewModel", "Download failed with HTTP $responseCode")
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(ctx, "Download failed: HTTP $responseCode", Toast.LENGTH_SHORT).show()
-                        _appUpdateStatus.value = AppUpdateStatus.Error("Download failed: HTTP $responseCode")
                     }
                 }
-            } catch (e: Exception) {
-                Log.e("MainViewModel", "Download failed with error", e)
+                val conn = connection?.takeIf { ready } ?: error("Too many redirects.")
+                val fileLength = conn.contentLengthLong
+                val limit = com.glyphix.app.logic.update.UpdatePolicy.MAX_BYTES
+                require(fileLength <= limit) { "Update exceeds the download size limit." }
+                val updates = File(ctx.cacheDir, "verified_updates").apply { mkdirs() }
+                val destination = File.createTempFile("glyphix-update-", ".apk", updates)
+                partial = destination
+                var total = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(destination).use { output ->
+                        val buffer = ByteArray(32768)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            total += n
+                            require(total <= limit) { "Update exceeds the download size limit." }
+                            output.write(buffer, 0, n)
+                            if (fileLength > 0) _appUpdateStatus.value = AppUpdateStatus.Downloading((total.toDouble()/fileLength).toFloat().coerceIn(0f,1f))
+                        }
+                    }
+                }
+                require(total > 0 && (fileLength <= 0 || total == fileLength)) { "Incomplete update download." }
+                require(verifyUpdatePackage(destination, versionName)) {
+                    "This APK does not match the installed Glyphix package, signing certificate, or requested release version."
+                }
                 withContext(Dispatchers.Main) {
-                    val errorMsg = e.message ?: "Unknown download error"
-                    Toast.makeText(ctx, "Download error: $errorMsg", Toast.LENGTH_SHORT).show()
-                    _appUpdateStatus.value = AppUpdateStatus.Error(errorMsg)
+                    if (installApk(destination)) {
+                        keep = true
+                        _appUpdateStatus.value = AppUpdateStatus.Idle
+                    } else _appUpdateStatus.value = AppUpdateStatus.Error("Unable to open Android's package installer.")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _appUpdateStatus.value = AppUpdateStatus.Idle
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    val error = e.message ?: "Update verification failed"
+                    Toast.makeText(ctx, error, Toast.LENGTH_SHORT).show()
+                    _appUpdateStatus.value = AppUpdateStatus.Error(error)
                 }
             } finally {
                 connection?.disconnect()
+                if (!keep) partial?.delete()
             }
         }
     }
 
-    private fun installApk(file: File) {
-        try {
+    /** PackageManager inspects the archive; the system installer independently enforces signing. */
+    @Suppress("DEPRECATION")
+    private fun verifyUpdatePackage(file: File, requestedVersion: String): Boolean {
+        return try {
+            val pm = ctx.packageManager
+            val modern = android.os.Build.VERSION.SDK_INT >= 28
+            val flags = if (modern) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+            val installed = pm.getPackageInfo(ctx.packageName, flags)
+            val candidate = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
+            fun code(info: android.content.pm.PackageInfo): Long = if (modern) info.longVersionCode else info.versionCode.toLong()
+            fun signers(info: android.content.pm.PackageInfo): Set<String> {
+                val signatures = if (modern) info.signingInfo?.apkContentsSigners else info.signatures
+                return signatures.orEmpty().map { signature ->
+                    java.security.MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                }.toSet()
+            }
+            val flagsInArchive = candidate.applicationInfo?.flags ?: return false
+            com.glyphix.app.logic.update.UpdatePolicy.allowedPackage(installed.packageName, candidate.packageName,
+                code(installed), code(candidate), requestedVersion, candidate.versionName,
+                flagsInArchive and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0,
+                signers(installed), signers(candidate))
+        } catch (_: Exception) { false }
+    }
+
+    private fun installApk(file: File): Boolean {
+        return try {
             val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
@@ -917,9 +881,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             ctx.startActivity(intent)
+            true
         } catch (e: Exception) {
             Log.e("MainViewModel", "Installation failed", e)
-            Toast.makeText(ctx, "Installation failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(ctx, "Installation failed", Toast.LENGTH_SHORT).show()
+            false
         }
     }
 
@@ -1104,7 +1070,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 Log.d("MainViewModel", "Checking remote config version...")
                 val url =
-                    URL("https://raw.githubusercontent.com/oliver-lebaigue-bright-bench/glyph-syncronator/main/zones.config?t=${System.currentTimeMillis()}")
+                    URL("https://raw.githubusercontent.com/oliver-lebaigue-bright-bench/glyphix/main/zones.config?t=${System.currentTimeMillis()}")
                 connection = url.openConnection() as HttpURLConnection
                 connection.useCaches = false
                 connection.connectTimeout = 5000
@@ -1196,7 +1162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var connection: HttpURLConnection? = null
         return try {
             Log.d("MainViewModel", "Performing zones.config update...")
-            val url = URL("https://raw.githubusercontent.com/oliver-lebaigue-bright-bench/glyph-syncronator/main/zones.config?t=${System.currentTimeMillis()}")
+            val url = URL("https://raw.githubusercontent.com/oliver-lebaigue-bright-bench/glyphix/main/zones.config?t=${System.currentTimeMillis()}")
             connection = withContext(Dispatchers.IO) {
                 url.openConnection()
             } as HttpURLConnection
@@ -1298,15 +1264,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    val _strobeEnabled = MutableStateFlow(false)
+    private val _strobeEnabled = MutableStateFlow(false)
     val strobeEnabled = _strobeEnabled.asStateFlow()
 
+    @Suppress("UNUSED_PARAMETER")
     fun setStrobeEnabled(enabled: Boolean) {
-        _strobeEnabled.value = enabled
-        MainActivity.serviceStatic?.setStrobeEnabled(enabled)
+        // Dedicated rapid strobe is disabled until a separately reviewed implementation exists.
+        _strobeEnabled.value = false
+        MainActivity.serviceStatic?.setStrobeEnabled(false)
         viewModelScope.launch(Dispatchers.IO) {
             ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
-                .edit { putBoolean("strobe_enabled", enabled) }
+                .edit { remove("strobe_enabled") }
         }
     }
 
@@ -1349,11 +1317,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncStats(explicitUid: String? = null) {
         val uid = explicitUid ?: _userId.value ?: return
+        fun stillVerified() = FirebaseAuth.getInstance().currentUser?.let { !it.isAnonymous && it.uid == uid } == true
+        if (!stillVerified()) return
         viewModelScope.launch {
             try {
                 val prefs = ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
                 val localTime = _totalVisualizedTime.value
                 var profile = userRepository.getUserProfile(uid)
+                if (!stillVerified()) return@launch
                 
                 if (profile == null) {
                     profile = UserProfile(
@@ -1376,17 +1347,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 
+                if (!stillVerified()) return@launch
                 _userProfile.value = profile
                 _userNickname.value = profile.displayName ?: "Anonymous"
                 
                 // If the user has signed in but hasn't set up their profile yet, show the setup dialog
                 if (!_isAnonymous.value && (profile.displayName.isNullOrBlank() || profile.displayName == "Anonymous")) {
                     showProfileSetup()
-                }
-
-                // Update internal UID if needed (though AuthListener should handle it)
-                if (explicitUid != null) {
-                    _userId.value = explicitUid
                 }
 
                 // Check if admin
@@ -1406,9 +1373,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateProfile(nickname: String, profilePictureBase64: String? = null) {
         val uid = _userId.value ?: return
+        fun stillVerified() = FirebaseAuth.getInstance().currentUser?.let { !it.isAnonymous && it.uid == uid } == true
+        if (!stillVerified()) return
         viewModelScope.launch {
             try {
-                val currentProfile = _userProfile.value ?: UserProfile(
+                if (!stillVerified()) return@launch
+                val currentProfile = _userProfile.value?.takeIf { it.userId == uid } ?: UserProfile(
                     userId = uid,
                     displayName = _userNickname.value,
                     createdAt = System.currentTimeMillis()
@@ -1418,6 +1388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     profilePictureUrl = profilePictureBase64 ?: currentProfile.profilePictureUrl
                 )
                 userRepository.saveUserProfile(updatedProfile)
+                if (!stillVerified()) return@launch
                 _userProfile.value = updatedProfile
                 _userNickname.value = nickname
                 
@@ -1433,10 +1404,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun uploadProfilePicture(uri: android.net.Uri) {
         val uid = _userId.value ?: return
+        fun stillVerified() = FirebaseAuth.getInstance().currentUser?.let { !it.isAnonymous && it.uid == uid } == true
+        if (!stillVerified()) return
         viewModelScope.launch {
             try {
+                if (!stillVerified()) return@launch
                 val base64 = userRepository.uploadProfilePicture(uid, uri, ctx)
-                updateProfile(_userNickname.value, base64)
+                if (stillVerified()) updateProfile(_userNickname.value, base64)
             } catch (e: Exception) {
                 Log.e("MainViewModel", "Failed to upload profile picture", e)
             }
@@ -1699,13 +1673,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prefs = ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
         _favoritePresets.value = prefs.getStringSet("favorite_presets", emptySet()) ?: emptySet()
         
-        _captureSource.value = AudioCaptureService.CaptureSource.INTERNAL
+        val savedSourceName = prefs.getString("capture_source", AudioCaptureService.CaptureSource.SMART.name)
+        _captureSource.value = com.glyphix.app.util.PreferenceValues.enumOrDefault(
+            AudioCaptureService.CaptureSource::class.java,
+            savedSourceName,
+            AudioCaptureService.CaptureSource.SMART,
+        )
 
         _uiAmplitudeSyncEnabled.value = prefs.getBoolean("ui_amplitude_sync_enabled", true)
         _aodEnabled.value = prefs.getBoolean("aod_enabled", false)
         _bananaModeEnabled.value = prefs.getBoolean("banana_mode_enabled", false)
         _hideNoveltyMode.value = prefs.getBoolean("hide_novelty_mode", false)
-        _penisModeEnabled.value = !_hideNoveltyMode.value && prefs.getBoolean("penis_mode_enabled", false)
 
         _totalVisualizedTime.value = prefs.getLong("total_visualized_time", 0L)
         _totalIdleTime.value = prefs.getLong("total_idle_time", 0L)
@@ -1720,6 +1698,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
             val user = firebaseAuth.currentUser
             if (user != null) {
+                if (_userId.value != user.uid || user.isAnonymous) {
+                    _userProfile.value = null
+                    _userNickname.value = if (user.isAnonymous) "Anonymous" else user.displayName ?: "Anonymous"
+                    _isAdmin.value = false
+                }
                 _userId.value = user.uid
                 _isAnonymous.value = user.isAnonymous
                 analytics.setUserId(user.uid)
@@ -1730,12 +1713,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     syncStats(user.uid)
                 }
             } else {
-                // User signed out (or never signed in). Clear all stale state so
-                // the UI doesn't keep showing the previous account.
                 _userId.value = null
                 _isAnonymous.value = true
                 _userProfile.value = null
                 _userNickname.value = "Anonymous"
+                _isAdmin.value = false
                 analytics.setUserId(null)
                 prefs.edit().remove("user_id").apply()
             }
@@ -1917,6 +1899,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_isShowingCommunity.value) { hideCommunity(); return true }
         if (_isShowingProfileSetup.value) { hideProfileSetup(); return true }
         if (_isShowingStats.value) { hideStats(); return true }
+        if (_isShowingAbout.value) { hideAbout(); return true }
         if (_isShowingLicense.value) { hideLicense(); return true }
         if (_isShowingEditor.value) { hideEditor(); return true }
 
@@ -2106,7 +2089,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setMaxBrightness(value: Int) {
-        val clamped = value.coerceIn(0, 4500)
+        val clamped = value.coerceIn(0, 4095)
         _maxBrightness.value = clamped
         MainActivity.serviceStatic?.setMaxBrightness(clamped)
         viewModelScope.launch(Dispatchers.IO) {
@@ -2312,8 +2295,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ── Flashlight ────────────────────────────────────────────────────────────
-    val _flashlightEnabled = MutableStateFlow(false)
-    val flashlightEnabled = _flashlightEnabled.asStateFlow()
+    val flashlightEnabled = com.glyphix.app.logic.safety.TorchSessionConsent.enabled
 
     val _flashlightMode = MutableStateFlow(TorchMode.AMPLITUDE)
     val flashlightMode = _flashlightMode.asStateFlow()
@@ -2334,13 +2316,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val flashlightBeatSensitivity = _flashlightBeatSensitivity.asStateFlow()
 
     fun setFlashlightEnabled(enabled: Boolean) {
-        _flashlightEnabled.value = enabled
+        // Only FlashlightScreen's explicit warning confirmation calls this with true.
+        if (enabled) com.glyphix.app.logic.safety.TorchSessionConsent.userConfirmedEnable()
+        else com.glyphix.app.logic.safety.TorchSessionConsent.revoke()
         analytics.logSettingChanged("flashlight_enabled", enabled)
-        viewModelScope.launch(Dispatchers.IO) {
-            ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
-                .edit { putBoolean("flashlight_enabled", enabled) }
-        }
-        MainActivity.serviceStatic?.setFlashlightEnabled(enabled)
+        val service = MainActivity.serviceStatic
+        if (service != null) service.setFlashlightEnabled(enabled)
+        else com.glyphix.app.service.AudioCaptureService.requestWidgetRefresh(ctx)
     }
 
     fun setFlashlightMode(mode: TorchMode) {
@@ -2595,7 +2577,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _hapticBeatSensitivity.value = prefs.getFloat("haptic_beat_sensitivity", 1.5f)
         _hapticBeatGamma.value = prefs.getFloat("haptic_beat_gamma", 8.0f)
 
-        _flashlightEnabled.value = prefs.getBoolean("flashlight_enabled", false)
+        // An older persisted torch setting must never arm lights after restart.
+        prefs.edit { remove("flashlight_enabled") }
         _flashlightMode.value = com.glyphix.app.util.PreferenceValues.enumOrDefault(TorchMode::class.java, prefs.getString("flashlight_mode", null), TorchMode.AMPLITUDE)
         _flashlightFreqMin.value = prefs.getInt("flashlight_freq_min", 20).toFloat()
         _flashlightFreqMax.value = prefs.getInt("flashlight_freq_max", 250).toFloat()
@@ -2604,7 +2587,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _idleBreathingEnabled.value = prefs.getBoolean("idle_breathing_enabled", false)
         _idlePattern.value = prefs.getString("idle_pattern", "pulse") ?: "pulse"
-        _strobeEnabled.value = prefs.getBoolean("strobe_enabled", false)
+        _strobeEnabled.value = false
+        prefs.edit { remove("strobe_enabled") }
         _disableGlyphsWhenSilent.value = prefs.getBoolean("disable_glyphs_when_silent", false)
         _overlayEnabled.value = prefs.getBoolean("overlay_enabled", false)
         _overlayTopEnabled.value = prefs.getBoolean("overlay_top_enabled", true)
@@ -2712,6 +2696,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         Log.d("MainViewModel", "Loaded ${list.size} presets from zones.config (v$version)")
                         _presetInfos.value = list
                         AutoPresetEngine.getInstance().setAvailablePresets(list)
+                        // Automatically replace invalid/"Default" preset keys with the real device default
+                        val cur = _selectedPreset.value
+                        if (list.isNotEmpty() && (cur.isBlank() || cur.equals("Default", ignoreCase = true) || list.none { it.key == cur })) {
+                            val preferred = when (selectedDevice.value) {
+                                DeviceProfile.DEVICE_NP3A, DeviceProfile.DEVICE_NP3APRO -> list.firstOrNull { it.key == "np3a" }
+                                DeviceProfile.DEVICE_NP2 -> list.firstOrNull { it.key == "np2" }
+                                DeviceProfile.DEVICE_NP2A -> list.firstOrNull { it.key == "np2a" }
+                                DeviceProfile.DEVICE_NP1 -> list.firstOrNull { it.key == "np1" }
+                                DeviceProfile.DEVICE_NP4A -> list.firstOrNull { it.key == "np4a" }
+                                DeviceProfile.DEVICE_NP4APRO -> list.firstOrNull { it.key == "np4ap-spectrum" }
+                                DeviceProfile.DEVICE_NP3 -> list.firstOrNull { it.key == "np3test" }
+                                DeviceProfile.DEVICE_NP4B -> list.firstOrNull { it.key == "np4b" }
+                                else -> null
+                            } ?: list.first()
+                            _selectedPreset.value = preferred.key
+                            ctx.getSharedPreferences("viz_prefs", Context.MODE_PRIVATE)
+                                .edit { putString("selected_preset", preferred.key) }
+                            MainActivity.serviceStatic?.setSelectedPreset(preferred.key)
+                        }
                     }
                 } catch (e: JSONException) {
                     Log.e("MainViewModel", "Invalid JSON in zones.config", e)
@@ -2762,19 +2765,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun signOut() {
-        // Just clear the user. The init logic will re-create an anonymous
-        // session (after a short delay) if no real sign-in happens.
-        // Previously this called signInAnonymously() immediately, which made
-        // it impossible to ever sign back in with the same provider right
-        // after logging out because Firebase would re-issue the cached
-        // anonymous account.
         FirebaseAuth.getInstance().signOut()
     }
 
     fun signInWithEmail(email: String, password: String, onError: (String) -> Unit) {
         viewModelScope.launch {
             try {
-                Log.d("MainViewModel", "Signing in with email: $email")
                 FirebaseAuth.getInstance().signInWithEmailAndPassword(email, password).await()
                 withContext(Dispatchers.Main) {
                     Toast.makeText(ctx, "Signed in!", Toast.LENGTH_SHORT).show()

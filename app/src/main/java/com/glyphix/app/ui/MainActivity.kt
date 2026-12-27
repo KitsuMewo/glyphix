@@ -31,12 +31,15 @@ import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -52,6 +55,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.glyphix.app.R
+import com.glyphix.app.logic.terms.TermsApplicationStartup
+import com.glyphix.app.logic.terms.TermsStore
 import com.glyphix.app.model.DeviceProfile
 import com.glyphix.app.service.AudioCaptureService
 import com.glyphix.app.service.GlyphNotificationListener
@@ -68,7 +73,17 @@ import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
 import androidx.core.net.toUri
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import dagger.hilt.android.AndroidEntryPoint
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
 
@@ -78,6 +93,8 @@ class MainActivity : ComponentActivity() {
 
     private var service: AudioCaptureService? = null
     private var bound = false
+    private var startedAfterTerms = false
+    private var serviceBindingRequested = false
     private var pendingResultCode = 0
     private var pendingData: Intent? = null
     private var hasPendingToken = false
@@ -104,6 +121,7 @@ class MainActivity : ComponentActivity() {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            if (!startedAfterTerms || !TermsStore.hasAccepted(this@MainActivity)) return
             val localBinder = binder as AudioCaptureService.LocalBinder
             service = localBinder.service
             serviceStatic = service
@@ -145,20 +163,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private val projectionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (!TermsStore.hasAccepted(this)) return@registerForActivityResult
         if (result.resultCode == RESULT_OK && result.data != null) {
             deliverProjectionToken(result.resultCode, result.data!!)
         }
     }
 
     private val audioPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+        if (!TermsStore.hasAccepted(this)) return@registerForActivityResult
+        val source = viewModel.captureSource.value
         if (isGranted) {
             toggleVisualizer()
+        } else if (source == AudioCaptureService.CaptureSource.SMART) {
+            // Smart Source can still sync built-in music & database lightshows even without mic permission
+            service?.startVisualizer()
         } else {
             Toast.makeText(this, getString(R.string.audio_permission_required), Toast.LENGTH_SHORT).show()
         }
     }
 
     private val overlayPermissionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (!TermsStore.hasAccepted(this)) return@registerForActivityResult
         if (Settings.canDrawOverlays(this)) {
             viewModel.setOverlayEnabled(true)
         } else {
@@ -167,6 +192,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val googleSignInLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (!TermsStore.hasAccepted(this)) return@registerForActivityResult
         val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
         try {
             val account = task.getResult(com.google.android.gms.common.api.ApiException::class.java)
@@ -198,16 +224,55 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchGoogleSignIn() {
-        try {
-            val webClientId = try {
-                getString(R.string.default_web_client_id)
+        // A Glyphix account always requires a provider credential accepted by Firebase.
+        // Music-service sessions have their own explicit entry point in Settings/Music.
+        val webClientId = try {
+            getString(R.string.default_web_client_id)
+        } catch (_: Exception) {
+            ""
+        }.trim()
+        if (webClientId.isEmpty()) {
+            return
+        }
+
+        lifecycleScope.launch {
+            try {
+                val credentialManager = CredentialManager.create(this@MainActivity)
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(webClientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(googleIdOption)
+                    .build()
+                val result = credentialManager.getCredential(
+                    request = request,
+                    context = this@MainActivity
+                )
+                val cred = result.credential
+                if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                    val googleToken = GoogleIdTokenCredential.createFrom(cred.data)
+                    val firebaseCred = GoogleAuthProvider.getCredential(googleToken.idToken, null)
+                    viewModel.linkWithCredential(firebaseCred)
+                    return@launch
+                }
+            } catch (_: GetCredentialCancellationException) {
+                return@launch
+            } catch (_: NoCredentialException) {
+                // Older providers without an eligible credential can use the registered legacy flow.
+            } catch (_: GetCredentialException) {
+                Log.w("MainActivity", "Credential Manager sign-in unavailable")
             } catch (_: Exception) {
-                ""
-            }.trim()
-            if (webClientId.isEmpty()) {
-                Toast.makeText(this, "Web Client ID is missing!", Toast.LENGTH_LONG).show()
-                return
+                Log.w("MainActivity", "Credential Manager could not complete sign-in")
             }
+            launchLegacyGoogleSignIn(webClientId)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchLegacyGoogleSignIn(webClientId: String) {
+        try {
             val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
                 .requestIdToken(webClientId)
                 .requestEmail()
@@ -229,12 +294,47 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
         )
 
+        // Do not create the ViewModel, bind capture, attach music, or handle incoming
+        // deep links before the current local terms and safety acknowledgement.
+        if (!TermsStore.hasAccepted(this)) {
+            setIntent(Intent(this, MainActivity::class.java))
+            // A previous app version could have left a started service.
+            stopService(Intent(this, AudioCaptureService::class.java))
+            setContent {
+                val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+                MaterialTheme(colorScheme = colors) {
+                    TermsScreen(
+                        onAccept = { terms, warning ->
+                            val saved = TermsStore.accept(this, terms, warning)
+                            if (saved) {
+                                // Start normally on a clean intent, never replay a pre-accept action.
+                                setIntent(Intent(this, MainActivity::class.java))
+                                recreate()
+                            }
+                            saved
+                        },
+                        onDecline = {
+                            stopService(Intent(this, AudioCaptureService::class.java))
+                            finishAndRemoveTask()
+                        }
+                    )
+                }
+            }
+            return
+        }
+
+        // The native music runtime is optional and its active setup can be
+        // deferred until explicit acceptance; standalone builds need no hook.
+        (application as? TermsApplicationStartup)?.initializeAfterTerms()
+        startedAfterTerms = true
+
         try {
             FirebaseDatabase.getInstance().setPersistenceEnabled(true)
         } catch (_: Exception) {}
 
+        com.glyphix.app.music.MusicIntegration.feature?.attach(this) { viewModel.selectTab(Tab.Music) }
         val intent = Intent(this, AudioCaptureService::class.java)
-        bindService(intent, serviceConnection, BIND_AUTO_CREATE)
+        serviceBindingRequested = bindService(intent, serviceConnection, BIND_AUTO_CREATE)
 
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
 
@@ -261,7 +361,6 @@ class MainActivity : ComponentActivity() {
             val selectedTheme by viewModel.selectedTheme.collectAsStateWithLifecycle()
             val selectedFont by viewModel.selectedFont.collectAsStateWithLifecycle()
             val bananaMode by viewModel.bananaModeEnabled.collectAsStateWithLifecycle()
-            val penisMode by viewModel.penisModeEnabled.collectAsStateWithLifecycle()
             val musicThemeColor by viewModel.musicThemeColor.collectAsStateWithLifecycle()
             val isRunning by viewModel.runningState.collectAsStateWithLifecycle()
 
@@ -301,7 +400,6 @@ class MainActivity : ComponentActivity() {
                 themeName = selectedTheme,
                 fontName = selectedFont,
                 bananaMode = bananaMode,
-                penisMode = penisMode,
                 musicPrimaryColor = musicThemeColor,
             ) {
                 val isMonsterTheme = selectedTheme.startsWith("Monster")
@@ -309,7 +407,7 @@ class MainActivity : ComponentActivity() {
                 Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                     GlyphixBackground()
 
-                    if (isMonsterTheme && !bananaMode && !penisMode) {
+                    if (isMonsterTheme && !bananaMode) {
                         val clawFilter = if (selectedTheme == "Monster Ultra White") {
                             androidx.compose.ui.graphics.ColorFilter.tint(Color(0xFF888888))
                         } else {
@@ -344,6 +442,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                     CommunityOverlays(viewModel = viewModel)
+                    com.glyphix.app.music.MusicIntegration.feature?.GlobalOverlays()
                 }
             }
         }
@@ -368,21 +467,38 @@ class MainActivity : ComponentActivity() {
             s.stopVisualizer()
         } else {
             val intent = Intent(this, AudioCaptureService::class.java)
-            startForegroundService(intent)
+            try {
+                startForegroundService(intent)
+            } catch (_: RuntimeException) {
+                Toast.makeText(this, "Could not start the audio service. Check permissions and try again.", Toast.LENGTH_SHORT).show()
+                return
+            }
 
             val source = viewModel.captureSource.value
+            if (source == AudioCaptureService.CaptureSource.SIMPMUSIC) {
+                com.glyphix.app.music.MusicIntegration.feature?.onSourceSelected()
+            }
             s.setCaptureSource(source)
             when (source) {
                 AudioCaptureService.CaptureSource.INTERNAL -> launchProjection()
-                AudioCaptureService.CaptureSource.MIC -> {
+                AudioCaptureService.CaptureSource.MIC,
+                AudioCaptureService.CaptureSource.VIZUALIZER -> {
                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                         s.startVisualizer()
                     } else {
                         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
-                AudioCaptureService.CaptureSource.SMART -> s.startVisualizer()
-                AudioCaptureService.CaptureSource.VIZUALIZER -> s.startVisualizer()
+                AudioCaptureService.CaptureSource.SMART -> {
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        s.startVisualizer()
+                    } else {
+                        // Start immediately for built-in music / DB lightshows AND request mic permission for live fallback
+                        s.startVisualizer()
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                AudioCaptureService.CaptureSource.SIMPMUSIC -> s.startVisualizer()
                 AudioCaptureService.CaptureSource.SPOTIFY -> s.startVisualizer()
                 AudioCaptureService.CaptureSource.NETWORK -> s.startVisualizer()
             }
@@ -391,14 +507,24 @@ class MainActivity : ComponentActivity() {
 
     private fun switchCaptureSource(source: AudioCaptureService.CaptureSource) {
         viewModel.setCaptureSource(source)
+        if (source == AudioCaptureService.CaptureSource.SIMPMUSIC) {
+            com.glyphix.app.music.MusicIntegration.feature?.onSourceSelected()
+        }
         val s = service
         if (s != null && s.isVisualizerRunning) {
             when (source) {
                 AudioCaptureService.CaptureSource.INTERNAL -> launchProjection()
-                AudioCaptureService.CaptureSource.MIC -> {
+                AudioCaptureService.CaptureSource.MIC,
+                AudioCaptureService.CaptureSource.VIZUALIZER -> {
                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                         s.setCaptureSource(source)
                     } else {
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                AudioCaptureService.CaptureSource.SMART -> {
+                    s.setCaptureSource(source)
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
@@ -480,10 +606,10 @@ class MainActivity : ComponentActivity() {
             it.setEdgeTopEnabled(viewModel.edgeTopEnabled.value)
             it.setEdgeBottomEnabled(viewModel.edgeBottomEnabled.value)
 
-            it.setPcStreamEnabled(viewModel.isPcStreamingActive.value)
             if (viewModel.pcCompanionIp.value.isNotEmpty()) {
                 it.setPcStreamTargetIp(viewModel.pcCompanionIp.value)
             }
+            it.setPcStreamEnabled(viewModel.isPcStreamingActive.value)
         }
     }
 
@@ -526,8 +652,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (!startedAfterTerms) {
+            super.onDestroy()
+            return
+        }
+        com.glyphix.app.music.MusicIntegration.feature?.detach(this)
         super.onDestroy()
-        unbindService(serviceConnection)
+        if (serviceBindingRequested) unbindService(serviceConnection)
         audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
         musicThemeHandler.onDestroy()
         val mediaSessionManager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
@@ -542,7 +673,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (!startedAfterTerms || !TermsStore.hasAccepted(this)) {
+            setIntent(Intent(this, MainActivity::class.java))
+            return
+        }
         setIntent(intent)
+        com.glyphix.app.music.MusicIntegration.feature?.onIntent(intent)
         intent.data?.let { uri ->
             if (uri.scheme == "glyphix" && uri.host == "spotify-callback") {
                 viewModel.spotifyAuthManager.handleAuthCallback(uri)
@@ -589,12 +725,7 @@ internal fun GlyphixApp(
     val context = LocalContext.current
 
     val visibleTabs = remember {
-        listOf(
-            Tab.Audio,
-            Tab.Leaderboard,
-            Tab.Settings,
-            Tab.Info
-        )
+        com.glyphix.app.music.primaryGlyphixTabs()
     }
 
     val pagerState = rememberPagerState(initialPage = visibleTabs.indexOf(selectedTab).coerceAtLeast(0)) { visibleTabs.size }
@@ -641,7 +772,6 @@ internal fun GlyphixApp(
 
     val isGlass = LocalIsGlassTheme.current
     val bananaMode = LocalBananaMode.current
-    val penisMode = LocalPenisMode.current
     val selectedTheme by viewModel.selectedTheme.collectAsStateWithLifecycle()
     val isMonster = selectedTheme.startsWith("Monster")
     val isFabMenuExpanded by viewModel.isFabMenuExpanded.collectAsStateWithLifecycle()
@@ -651,6 +781,7 @@ internal fun GlyphixApp(
     val developerModeEnabled by viewModel.developerModeEnabled.collectAsStateWithLifecycle()
 
     val screenTitle = when (selectedTab) {
+        Tab.Music -> "Music"
         Tab.Audio -> "Glyphix"
         Tab.Leaderboard -> "Leaderboard"
         Tab.Spotify -> "Spotify"
@@ -661,7 +792,7 @@ internal fun GlyphixApp(
         Tab.Settings -> "Settings"
     }
 
-    val pagePadding = PaddingValues(bottom = 100.dp, top = 6.dp)
+    val pagePadding = PaddingValues(bottom = 150.dp)
 
     Column(
         modifier = Modifier
@@ -711,7 +842,7 @@ internal fun GlyphixApp(
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
-                beyondViewportPageCount = visibleTabs.size,
+                beyondViewportPageCount = 0,
                 userScrollEnabled = true
             ) { page ->
             if (page >= visibleTabs.size) return@HorizontalPager
@@ -724,16 +855,12 @@ internal fun GlyphixApp(
                         val absOffset = pageOffset.coerceIn(-1f, 1f).let { kotlin.math.abs(it) }
                         val fraction = 1f - absOffset
 
-                        val scale = 0.82f + (1f - 0.82f) * fraction
+                        val scale = 0.92f + (1f - 0.92f) * fraction
                         scaleX = scale
                         scaleY = scale
                         alpha = fraction.pow(1.5f) // Softer fade
 
-                        val maxRotation = 10f
-                        val rotationAmount = maxRotation * (1f - fraction)
-                        rotationZ = if (pageOffset > 0) -rotationAmount else rotationAmount
-                        
-                        translationY = 50f * (1f - fraction)
+                        translationY = 24f * (1f - fraction)
                     }
             ) {
                 when (tab) {
@@ -744,7 +871,6 @@ internal fun GlyphixApp(
                         val captureSource by viewModel.captureSource.collectAsStateWithLifecycle()
                         val latencyWizardState by viewModel.latencyWizardState.collectAsStateWithLifecycle()
                         val bananaMode by viewModel.bananaModeEnabled.collectAsStateWithLifecycle()
-                        val penisMode by viewModel.penisModeEnabled.collectAsStateWithLifecycle()
                         val spotifyPlaybackState by viewModel.spotifyRepository.playbackState.collectAsStateWithLifecycle()
                         val networkPacketsReceived by viewModel.networkPacketsReceived.collectAsStateWithLifecycle()
                         val pcPacketsSent by viewModel.pcPacketsSent.collectAsStateWithLifecycle()
@@ -777,21 +903,28 @@ internal fun GlyphixApp(
                             pcCompanionIp = pcCompanionIp,
                             isPcStreamingActive = isPcStreamingActive,
                             onTogglePcStream = { enabled ->
-                                viewModel.setPcStreamingActive(enabled)
-                                MainActivity.serviceStatic?.setPcStreamEnabled(enabled)
-                                if (enabled && !isRunning) {
-                                    onToggleVisualizer()
+                                val valid = !enabled || com.glyphix.app.logic.network.LocalPcAddress.valid(pcCompanionIp)
+                                if (!valid) {
+                                    Toast.makeText(context, "Enter a private IPv4 address on your trusted local network.", Toast.LENGTH_LONG).show()
+                                } else {
+                                    viewModel.setPcStreamingActive(enabled)
+                                    MainActivity.serviceStatic?.setPcStreamEnabled(enabled)
+                                    if (enabled && !isRunning) onToggleVisualizer()
                                 }
                             },
                             onPcIpChanged = { ip ->
+                                viewModel.setPcStreamingActive(false)
                                 viewModel.setPcCompanionIp(ip)
+                                MainActivity.serviceStatic?.setPcStreamEnabled(false)
                                 MainActivity.serviceStatic?.setPcStreamTargetIp(ip)
                             },
                             onDiscoverPc = {
                                 Toast.makeText(context, "Searching for PC Companion...", Toast.LENGTH_SHORT).show()
                                 MainActivity.serviceStatic?.discoverPcCompanion { ip ->
                                     if (!ip.isNullOrBlank()) {
+                                        viewModel.setPcStreamingActive(false)
                                         viewModel.setPcCompanionIp(ip)
+                                        MainActivity.serviceStatic?.setPcStreamEnabled(false)
                                         MainActivity.serviceStatic?.setPcStreamTargetIp(ip)
                                         Toast.makeText(context, "Found PC Companion at $ip", Toast.LENGTH_SHORT).show()
                                     } else {
@@ -813,7 +946,6 @@ internal fun GlyphixApp(
                             onRunLatencyWizard = { viewModel.runLatencyWizard() },
                             onResetLatencyWizard = { viewModel.resetLatencyWizard() },
                             bananaMode = bananaMode,
-                            penisMode = penisMode,
                             spotifyPlaybackState = spotifyPlaybackState,
                             onSpotifyTogglePlay = { viewModel.spotifyRepository.togglePlayPause() },
                             onSpotifyNext = { viewModel.spotifyRepository.skipNext() },
@@ -831,6 +963,15 @@ internal fun GlyphixApp(
                             vizStateProvider = { vizState.value },
                             viewModel = viewModel
                         )
+                    }
+                    Tab.Music -> {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(bottom = 86.dp)
+                        ) {
+                            com.glyphix.app.music.MusicIntegration.feature?.Screen(Modifier.fillMaxSize())
+                        }
                     }
                     Tab.Spotify -> {
                         SpotifyScreen(
@@ -899,6 +1040,13 @@ internal fun GlyphixApp(
             }
         }
 
+        // The same native player remains available while configuring Glyphs, haptics and audio.
+        if (selectedTab != Tab.Music) {
+            com.glyphix.app.music.MusicIntegration.feature?.Player(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 104.dp, start = 16.dp, end = 16.dp),
+                onOpenMusic = { viewModel.selectTab(Tab.Music) }
+            )
+        }
         // Floating Bottom Navigation Bar (Floats directly over pages with no reserved space)
         FloatingBottomBar(
             selectedTab = selectedTab,

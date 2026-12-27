@@ -4,7 +4,18 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.plugin.compose'
     id 'com.google.gms.google-services'
+    id 'com.google.dagger.hilt.android'
+    id 'com.google.devtools.ksp'
 }
+
+// Never use a debug key for a production APK. Credentials are supplied by the release owner.
+def releaseKeyPath = providers.environmentVariable('GLYPHIX_RELEASE_KEYSTORE').orNull
+def releaseStorePassword = providers.environmentVariable('GLYPHIX_RELEASE_STORE_PASSWORD').orNull
+def releaseKeyAlias = providers.environmentVariable('GLYPHIX_RELEASE_KEY_ALIAS').orNull
+def releaseKeyPassword = providers.environmentVariable('GLYPHIX_RELEASE_KEY_PASSWORD').orNull
+def releaseKeyAvailable = [releaseKeyPath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword].every { it != null && !it.isBlank() }
+
+def stableRequested = providers.gradleProperty('glyphixStableRelease').orNull == 'true'
 
 android {
     namespace 'com.glyphix.app'
@@ -15,8 +26,15 @@ android {
         applicationId "com.glyphix.app"
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName '1.0-beta.3'
+        versionCode stableRequested ? 12 : 11
+        versionName stableRequested ? '1.0.0' : '1.0.0-rc.2'
+    }
+
+    sourceSets {
+        main {
+            // AGP built-in Kotlin requires additional Kotlin roots in the Kotlin source set.
+            kotlin.directories.add('src/standalone/java')
+        }
     }
 
     signingConfigs {
@@ -27,16 +45,18 @@ android {
             keyPassword 'android'
         }
         release {
-            storeFile rootProject.file('keystore/debug.keystore')
-            storePassword 'android'
-            keyAlias 'androiddebugkey'
-            keyPassword 'android'
+            if (releaseKeyAvailable) {
+                storeFile rootProject.file(releaseKeyPath)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            if (releaseKeyAvailable) signingConfig signingConfigs.release
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -65,10 +85,27 @@ android {
 
 }
 
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach {
+    doFirst {
+        if (!stableRequested) { throw new GradleException('Use -PglyphixStableRelease=true only for the approved stable build.') }
+        if (!releaseKeyAvailable || !rootProject.file(releaseKeyPath).isFile()) {
+            throw new GradleException('Release signing requires the authorised Glyphix release keystore and credentials; use assembleDebug for development.')
+        }
+        if (rootProject.file(releaseKeyPath).canonicalFile == rootProject.file('keystore/debug.keystore').canonicalFile || releaseKeyAlias.equalsIgnoreCase('androiddebugkey')) {
+            throw new GradleException('A debug key cannot sign the release variant.')
+        }
+    }
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }
+}
+
+configurations.configureEach {
+    // Use Android's platform JSON classes, not the desktop implementation.
+    exclude group: 'org.json', module: 'json'
 }
 
 dependencies {
@@ -82,12 +119,20 @@ dependencies {
 
     // 2. Compose BOM - Manages versions for all compose libs below
     implementation platform('androidx.compose:compose-bom:2026.09.00')
+    // M3 1.5 alpha line: needed for the expressive floating toolbar used in the bottom bar.
+    implementation 'androidx.compose.material3:material3:1.5.0-alpha23'
 
-    // Firebase
+    // Firebase & Google Sign-In
+    implementation 'com.google.dagger:hilt-android:2.60.1'
+    ksp 'com.google.dagger:hilt-android-compiler:2.60.1'
+    ksp 'org.jetbrains.kotlin:kotlin-metadata-jvm:2.4.20'
     implementation platform('com.google.firebase:firebase-bom:34.15.0')
     implementation 'com.google.firebase:firebase-analytics'
     implementation 'com.google.firebase:firebase-database'
     implementation 'com.google.android.gms:play-services-auth:21.6.0'
+    implementation 'androidx.credentials:credentials:1.5.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.11.0'
     implementation 'com.google.firebase:firebase-auth'
 
